@@ -2,7 +2,7 @@
 """Fetch and rank candidate posts for the GPT-6 Astra 3D gallery.
 
 Single-run replacement for ad-hoc curl loops: multi-query advanced search via
-twitterapi.io with pagination and rate-limit backoff, dedup, original-post and
+the X API compatibility route with pagination and rate-limit backoff, dedup, original-post and
 3D-keyword filtering, existing-entry exclusion, engagement ranking.
 
 Time window defaults to "last sync -> now": meta.lastSyncAt from
@@ -17,7 +17,7 @@ Usage:
     python3 fetch_candidates.py --since 2026-09-04T22:49:00Z
     python3 fetch_candidates.py --mark-synced         # after deploy
 
-Key comes from $TWITTERAPI_KEY or <repo>/.env.local. Writes ranked candidates
+Key comes from the environment or <repo>/.env.local. Writes ranked candidates
 to --out and prints a compact table. Exit code 0 even with zero candidates
 (empty windows are normal); non-zero only on auth/network failure.
 """
@@ -33,7 +33,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-BASE = "https://api.twitterapi.io/twitter/tweet/advanced_search"
+PROVIDERS = {
+    "BLIPBIRD_API_KEY": "https://api.blipbird.com",
+    "TWITTERAPI_KEY": "https://api.twitterapi.io",
+}
 
 QUERIES = [
     '"GPT-6 Astra" 3D',
@@ -56,17 +59,24 @@ KEYWORDS = [
 TIME_FMT = "%a %b %d %H:%M:%S %z %Y"
 
 
-def load_key(repo):
-    key = os.environ.get("TWITTERAPI_KEY", "").strip()
-    if key:
-        return key
+def load_source(repo):
+    """Prefer process settings to the local file. Keep credentials host-specific."""
+    for name, origin in PROVIDERS.items():
+        key = os.environ.get(name, "").strip()
+        if key:
+            return origin, key
     env_path = os.path.join(repo, ".env.local")
     if os.path.exists(env_path):
-        for line in open(env_path, encoding="utf-8"):
-            line = line.strip()
-            if line.startswith("TWITTERAPI_KEY="):
-                return line.split("=", 1)[1].strip()
-    sys.exit("ERROR: TWITTERAPI_KEY not set and .env.local has no TWITTERAPI_KEY")
+        keys = {}
+        with open(env_path, encoding="utf-8") as env:
+            for line in env:
+                name, _, value = line.strip().partition("=")
+                if name in PROVIDERS and value.strip():
+                    keys[name] = value.strip()
+        for name, origin in PROVIDERS.items():
+            if name in keys:
+                return origin, keys[name]
+    sys.exit("ERROR: set BLIPBIRD_API_KEY in the environment or .env.local")
 
 
 def load_data(repo):
@@ -88,22 +98,31 @@ def parse_iso(s):
             return None
 
 
-def api_search(key, query, cursor="", retries=3):
+def api_search(source, query, cursor="", retries=3):
     params = {"query": query, "queryType": "Latest"}
     if cursor:
         params["cursor"] = cursor
-    url = BASE + "?" + urllib.parse.urlencode(params)
+    origin, key = source
+    url = origin + "/twitter/tweet/advanced_search?" + urllib.parse.urlencode(params)
     for attempt in range(1, retries + 1):
-        req = urllib.request.Request(url, headers={"X-API-Key": key})
+        req = urllib.request.Request(url)
+        req.add_unredirected_header("X-API-Key", key)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read())
+                data = json.loads(resp.read())
+                if (not isinstance(data, dict) or data.get("error")
+                        or data.get("status") in ("error", "failed")
+                        or not isinstance(data.get("tweets"), list)):
+                    sys.exit("ERROR: search failed or returned invalid tweets")
+                return data
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503) and attempt < retries:
                 time.sleep(5 * attempt)
                 continue
             if e.code == 401:
-                sys.exit("ERROR: twitterapi.io returned 401 — key expired/revoked")
+                sys.exit(f"ERROR: {origin} returned 401 — check the matching key")
+            if e.code == 410 and origin == PROVIDERS["TWITTERAPI_KEY"]:
+                sys.exit("ERROR: TwitterAPI.io has closed. Set BLIPBIRD_API_KEY instead.")
             raise
         except OSError:
             # URLError, ssl.SSLError, ConnectionError — transient network
@@ -181,7 +200,7 @@ def main():
         mark_synced(args, repo, data_path, data)
         return
 
-    key = load_key(repo)
+    source = load_source(repo)
     end = dt.datetime.now(dt.timezone.utc)
     start, src = resolve_start(args, data, end)
     if start >= end:
@@ -197,9 +216,9 @@ def main():
         int(start.timestamp()), int(end.timestamp()))
     for q in QUERIES:
         qfull = f"{q} {qbase}"
-        cursor, pages = "", 0
+        cursor, pages, seen = "", 0, set()
         while pages < args.max_pages:
-            d = api_search(key, qfull, cursor)
+            d = api_search(source, qfull, cursor)
             got = d.get("tweets") or []
             fetched += len(got)
             for t in got:
@@ -208,6 +227,9 @@ def main():
             pages += 1
             if not d.get("has_next_page") or not cursor:
                 break
+            if cursor in seen:
+                sys.exit("ERROR: search returned a repeated cursor")
+            seen.add(cursor)
             time.sleep(1.0)  # stay under the per-minute rate limit
         time.sleep(1.0)
 
