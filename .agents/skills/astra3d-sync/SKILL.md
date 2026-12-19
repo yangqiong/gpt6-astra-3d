@@ -5,7 +5,7 @@ description: >-
   gallery site. Use whenever the user asks to 采集/抓取/更新/发布 the Astra 3D 画廊
   (collect recent posts from X, update creations.json, redeploy the site), or asks
   for a scheduled sync run — even short phrases like "采集一下" "更新画廊" "同步最近作品"
-  or "astra sync" in the gpt6-astra-3d repo. Covers the full pipeline: twitterapi.io
+  or "astra sync" in the gpt6-astra-3d repo. Covers the full pipeline: X
   search → filter original 3D posts → bilingual entries → README sync → git push deploy.
 ---
 
@@ -19,8 +19,10 @@ deploy with wrangler manually unless Actions is broken.
 ## Preconditions (verify, then stop reporting them)
 
 1. `data/creations.json` loads and `npm run sync:readme` exists (repo intact).
-2. `.env.local` contains `TWITTERAPI_KEY`. If missing, ask the user — do not
-   search the disk for keys. Never print the key value or commit `.env.local`.
+2. Set `BLIPBIRD_API_KEY` for paid X search in the environment or `.env.local`.
+   Process settings win over the file. Remove a legacy `TWITTERAPI_KEY` export
+   before switching via the file. TwitterAPI.io has shut down. Its key is never
+   sent to Blipbird. Do not search for, print or commit keys.
 
 ## Step 1 — Fetch candidates (one command, ~1 min)
 
@@ -119,7 +121,7 @@ languages) and the build prints no errors.
 
 ```bash
 git add data/creations.json README.md README.zh-CN.md
-git commit -m "docs: add N creations via twitterapi.io search"
+git commit -m "docs: add N creations via X search"
 python3 .agents/skills/astra3d-sync/scripts/fetch_candidates.py --mark-synced
 git add data/creations.json && git commit -m "chore: mark lastSyncAt"
 git push
@@ -140,8 +142,7 @@ one-line reasons for the notable rejections, and the deployed URL.
 
 ## Failure modes
 
-- **HTTP 401 from twitterapi.io**: key expired/revoked → ask user for a new
-  `TWITTERAPI_KEY` (also update `.env.local`).
+- **HTTP 401**: verify the key for the selected host before running again.
 - **Zero results for every query**: almost always a bad time window (script
   prints it) or rate-limit exhaustion; retry after 60 s before concluding.
 - **`isReply` filtering**: the script drops replies; a great work posted as a
